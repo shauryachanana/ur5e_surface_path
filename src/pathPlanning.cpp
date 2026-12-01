@@ -1384,6 +1384,38 @@ bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints)
     );
 
     /* ============================================================
+       DUMP COMBINED TRAJECTORY TO CSV
+       ============================================================ */
+    {
+        std::ofstream trajFile("final_trajectory.csv");
+
+        if(!trajFile.is_open())
+        {
+            RCLCPP_ERROR(logger, "Could not open final_trajectory.csv");
+        }
+        else
+        {
+            trajFile.precision(9);
+
+            trajFile << "t";
+            for(const auto &name : combinedJointTrajectory.joint_names)
+                trajFile << "," << name;
+            trajFile << "\n";
+
+            for(const auto &pt : combinedJointTrajectory.points)
+            {
+                trajFile << rclcpp::Duration(pt.time_from_start).seconds();
+                for(double q : pt.positions)
+                    trajFile << "," << q;
+                trajFile << "\n";
+            }
+
+            RCLCPP_WARN(logger, "Wrote %zu points to final_trajectory.csv",
+                        combinedJointTrajectory.points.size());
+        }
+    }
+
+    /* ============================================================
        CHECK THE ROBOT AGAINST ONLY THE FIRST TRAJECTORY POINT
        ============================================================ */
 
