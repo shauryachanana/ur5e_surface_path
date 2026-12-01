@@ -331,7 +331,7 @@ geometry_msgs::msg::Pose poseFor(Triangle* triangle){
     const tf2::Vector3 penTip(
         -triangle->centreOfTriangle[0] * 0.001,
         -triangle->centreOfTriangle[1] * 0.001 + 0.65f,
-        triangle->centreOfTriangle[2] * 0.001
+        triangle->centreOfTriangle[2] * 0.001 + 0.3f
     );
 
     const tf2::Vector3 toolToTip =
@@ -378,7 +378,7 @@ geometry_msgs::msg::Pose liftedPose(Triangle* triangle){
 void edgeTipPose(){
     sm.vars.edgePenTip.x = - (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[0] * 0.001f);
     sm.vars.edgePenTip.y = - (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[1] * 0.001f) + 0.65f;
-    sm.vars.edgePenTip.z = (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[2] * 0.001f);
+    sm.vars.edgePenTip.z = (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[2] * 0.001f) + 0.3f;
 }
 
 bool moveToPointWithPenRotation(){
@@ -612,7 +612,7 @@ void edgePoseWithOldOrient(){
     const tf2::Vector3 edgeTip(
         - (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[0] * 0.001f),
         - (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[1] * 0.001f) + 0.65f,
-          (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[2] * 0.001f)
+          (sm.vars.sortedEdges[sm.vars.iterator]->centreOfEdge[2] * 0.001f) + 0.3f
     );
 
     // Properly rotate the pen length offset using the orientation matrix
@@ -1382,6 +1382,38 @@ bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints)
         "Combined trajectory duration: %.3f seconds",
         totalDurationSeconds
     );
+
+    /* ============================================================
+       DUMP COMBINED TRAJECTORY TO CSV
+       ============================================================ */
+    {
+        std::ofstream trajFile("final_trajectory.csv");
+
+        if(!trajFile.is_open())
+        {
+            RCLCPP_ERROR(logger, "Could not open final_trajectory.csv");
+        }
+        else
+        {
+            trajFile.precision(9);
+
+            trajFile << "t";
+            for(const auto &name : combinedJointTrajectory.joint_names)
+                trajFile << "," << name;
+            trajFile << "\n";
+
+            for(const auto &pt : combinedJointTrajectory.points)
+            {
+                trajFile << rclcpp::Duration(pt.time_from_start).seconds();
+                for(double q : pt.positions)
+                    trajFile << "," << q;
+                trajFile << "\n";
+            }
+
+            RCLCPP_WARN(logger, "Wrote %zu points to final_trajectory.csv",
+                        combinedJointTrajectory.points.size());
+        }
+    }
 
     /* ============================================================
        CHECK THE ROBOT AGAINST ONLY THE FIRST TRAJECTORY POINT
