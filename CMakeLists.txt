@@ -28,6 +28,7 @@ add_executable(
   src/trianglesOperations.cpp
   src/pathPlanning.cpp
   src/pointCloudOperations.cpp
+  src/rasterPlanning.cpp
 )
 add_executable(reachability src/reachability.cpp)
 

@@ -16,13 +16,11 @@ std::vector<Triangle> plannedPath;
 // Recovery only considers these triangles; it never scans the whole mesh.
 std::vector<int> branchPoints;
 
-// Distance from tool0 to the pen tip along tool0's local +Z axis.
+// PEN_LENGTH and JUMP_LIFT are defined in trace_cube.hpp
+// (shared with rasterPlanning.cpp).
 // Positions in this file are in meters: 0.05 = 50 mm, 0.01 = 10 mm.
-constexpr double PEN_LENGTH = 0.05;
 constexpr int PEN_ROTATION_STEPS = 50;
 
-//pen tip height above the surface during a jump [m]
-constexpr double JUMP_LIFT = 0.05;
 constexpr int MAX_JUMP_TRIES = 3;
 
 std::size_t lastUsefulWaypointCount = 0;
@@ -862,7 +860,8 @@ bool confirmPathExecution(float coveragePercent){
 // ---- DIAGNOSTIC SWITCH: uncomment to run waypoint-by-waypoint ----
 // #define EXECUTE_BY_WAYPOINTS
 
-bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints)
+bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints,
+                        const std::string &csvFilename)
 {
     auto logger =
         rclcpp::get_logger("executePlannedPath");
@@ -1387,11 +1386,11 @@ bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints)
        DUMP COMBINED TRAJECTORY TO CSV
        ============================================================ */
     {
-        std::ofstream trajFile("final_trajectory.csv");
+        std::ofstream trajFile(csvFilename);
 
         if(!trajFile.is_open())
         {
-            RCLCPP_ERROR(logger, "Could not open final_trajectory.csv");
+            RCLCPP_ERROR(logger, "Could not open %s", csvFilename.c_str());
         }
         else
         {
@@ -1410,8 +1409,9 @@ bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints)
                 trajFile << "\n";
             }
 
-            RCLCPP_WARN(logger, "Wrote %zu points to final_trajectory.csv",
-                        combinedJointTrajectory.points.size());
+            RCLCPP_WARN(logger, "Wrote %zu points to %s",
+                        combinedJointTrajectory.points.size(),
+                        csvFilename.c_str());
         }
     }
 

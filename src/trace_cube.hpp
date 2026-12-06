@@ -39,6 +39,13 @@
 #define TEMPORARY
 #define MIN_DIST_TO_LIFT 5
 
+// Distance from tool0 to the pen tip along tool0's local +Z axis [m].
+// Shared by pathPlanning.cpp and rasterPlanning.cpp.
+constexpr double PEN_LENGTH = 0.05;
+
+//pen tip height above the surface during a jump [m]
+constexpr double JUMP_LIFT = 0.05;
+
 extern std::ofstream visited;
 
 struct Triangle;
@@ -211,7 +218,9 @@ float computeCoveragePercent(const std::vector<Triangle> &plannedPathVec);
 bool confirmPathExecution(float coveragePercent);
 //replays the already-planned, already-verified trajectories in order;
 //performs no planning/decision logic of its own
-bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints);
+//csvFilename: where the combined trajectory is dumped for offline replay
+bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints,
+                        const std::string &csvFilename = "final_trajectory.csv");
 
 void init();
 void goHome();

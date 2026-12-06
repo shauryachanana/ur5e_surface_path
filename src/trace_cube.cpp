@@ -1,5 +1,6 @@
 #include "trace_cube.hpp"
 #include "stateMachineIKU/tracingStateMachine.hpp"
+#include "rasterPlanning.hpp"
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -806,6 +807,49 @@ int main(int argc, char** argv)
 
 
     // ============================================================
+    // SCAN MODE
+    //
+    // mode:=triangles (default) -> existing triangle tracing below
+    // mode:=raster              -> raster scan (rasterPlanning.cpp)
+    // ============================================================
+
+    const std::string scanMode =
+        node->get_parameter_or<std::string>("mode", "triangles");
+
+    if(scanMode != "triangles" && scanMode != "raster")
+    {
+        RCLCPP_WARN(logger, "unknown mode '%s', using 'triangles'", scanMode.c_str());
+    }
+    RCLCPP_WARN(logger, "scan mode: %s", scanMode.c_str());
+
+    // used by the execution and performance sections of both modes
+    bool executionSuccessful = false;
+    bool executionAttempted = false;
+
+    std::chrono::steady_clock::time_point
+        tracing_start;
+
+    std::chrono::steady_clock::time_point
+        tracing_end;
+
+    if(scanMode == "raster")
+    {
+        executionSuccessful =
+            runRasterScan(
+                measuring,
+                trace_points,
+                total_path_length,
+                tracing_start,
+                tracing_end,
+                executionAttempted
+            );
+    }
+    else
+    {
+    // (triangle mode: existing code, indentation left unchanged)
+
+
+    // ============================================================
     // FIND TRIANGLES WITH FEWEST NEIGHBOURS
     // ============================================================
 
@@ -1156,15 +1200,8 @@ int main(int argc, char** argv)
     // PHYSICAL EXECUTION + PERFORMANCE MEASUREMENT
     // ============================================================
 
-    bool executionSuccessful = false;
-    bool executionAttempted = false;
-
-    std::chrono::steady_clock::time_point
-        tracing_start;
-
-    std::chrono::steady_clock::time_point
-        tracing_end;
-
+    // executionSuccessful / executionAttempted / tracing_start / tracing_end
+    // are declared before the scan-mode branch (shared with raster mode)
 
     if(confirmPathExecution(
             coveragePercent
@@ -1237,6 +1274,8 @@ int main(int argc, char** argv)
             "path execution cancelled by user"
         );
     }
+
+    }   // end of triangle mode (scanMode != "raster")
 
 
     // ============================================================
