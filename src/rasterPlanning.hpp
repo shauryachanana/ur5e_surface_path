@@ -8,6 +8,8 @@
 #include <vector>
 #include <geometry_msgs/msg/point.hpp>
 
+constexpr double RASTER_DEFAULT_STANDOFF = 0.002;
+
 /*
  * Raster scan mode (ros2 run ... --ros-args -p mode:=raster).
  *
@@ -20,13 +22,14 @@
  * The arguments are main()'s performance-measurement variables, so the
  * existing TCP trace / performance summary also works in raster mode.
  *
- * returns true only if every planned patch was executed successfully
+ * returns true if a plan-only run produced a scan or execution succeeded
  */
 bool runRasterScan(std::atomic<bool> &measuring,
                    std::vector<geometry_msgs::msg::Point> &tracePoints,
                    double &totalPathLength,
                    std::chrono::steady_clock::time_point &tracingStart,
                    std::chrono::steady_clock::time_point &tracingEnd,
-                   bool &executionAttempted);
+                   bool &executionAttempted,
+                   const Eigen::Isometry3d &meshPose, bool noBreakRequested);
 
 #endif

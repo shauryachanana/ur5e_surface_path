@@ -2,6 +2,8 @@
 #include "stateMachineIKU/tracingStateMachine.hpp"
 #include <iostream>
 #include <climits>
+#include <chrono>
+#include <thread>
 
 extern tracingStateMachine sm;
 
@@ -45,18 +47,9 @@ void goHome(){
     RCLCPP_WARN(logger, "going home");
     #endif
 
-    std::vector<double> preferred_joints = {
-        -90.0 * M_PI / 180.0,
-        -110.0 * M_PI / 180.0,
-        -45.0 * M_PI / 180.0,
-        -110.0 * M_PI / 180.0,
-        -260.0 * M_PI / 180.0,
-        -180.0 * M_PI / 180.0
-    };
-
     RCLCPP_WARN(logger, "set joint target");
 
-    gripper_group_interface->setJointValueTarget(preferred_joints);
+    gripper_group_interface->setJointValueTarget(SCAN_READY_JOINTS);
 
     moveit::planning_interface::MoveGroupInterface::Plan home_plan;
 
@@ -252,7 +245,7 @@ bool moveToPoint(movementDirection movementDir, waypointType waypoint, const std
             pathHistory.push(newWaypoint);
             //dont use it as a counter, use .isTraced on the Triangle
             //also share any ideas you have regarding the "planning" part
-            RCLCPP_ERROR(logger, "type of waypoint: %d",(int)pathHistory.top().typeOfWaypoint);
+            RCLCPP_DEBUG(logger, "type of waypoint: %d",(int)pathHistory.top().typeOfWaypoint);
         }
         
         target_poses.pop_back();
@@ -528,12 +521,12 @@ bool moveToPointWithPenRotation(){
             }
         }
 
-        RCLCPP_ERROR(logger, "pen rotation at edge planned successfully");
+        RCLCPP_DEBUG(logger, "pen rotation at edge planned successfully");
         return true;
     }
     moveit_msgs::msg::RobotTrajectory t2;
     const double f2 = gripper_group_interface->computeCartesianPath(target_poses, 0.01, t2, false);
-    RCLCPP_ERROR(logger, "diag: same path WITHOUT collision check: fraction=%f", f2);
+    RCLCPP_DEBUG(logger, "diag: same path WITHOUT collision check: fraction=%f", f2);
 
     // moveToPoint() already added the edge waypoint before this rotation
     // was attempted. The rotation is part of that same waypoint, so if the
@@ -848,9 +841,9 @@ float computeCoveragePercent(const std::vector<Triangle> &plannedPathVec){
     return 100.0f * (float)plannedPathVec.size() / (float)vectorOfTriangles.size();
 }
 
-bool confirmPathExecution(float coveragePercent){
+bool confirmPathExecution(float coveragePercent, const char *coverageUnit){
     auto logger = rclcpp::get_logger("confirmPathExecution");
-    RCLCPP_WARN(logger, "planned path covers %.1f%% of the surface triangles", coveragePercent);
+    RCLCPP_WARN(logger, "planned path covers %.1f%% of %s", coveragePercent, coverageUnit);
     std::cout << "Execute this planned path? [Y/N]: " << std::flush;
     std::string response;
     std::getline(std::cin, response);
@@ -861,7 +854,7 @@ bool confirmPathExecution(float coveragePercent){
 // #define EXECUTE_BY_WAYPOINTS
 
 bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints,
-                        const std::string &csvFilename)
+                        const std::string &csvFilename, bool waitForStart)
 {
     auto logger =
         rclcpp::get_logger("executePlannedPath");
@@ -1419,68 +1412,63 @@ bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints,
        CHECK THE ROBOT AGAINST ONLY THE FIRST TRAJECTORY POINT
        ============================================================ */
 
-    auto currentState =
-        gripper_group_interface->getCurrentState(1.0);
-
-    if(!currentState)
+    const auto &firstPoint = combinedJointTrajectory.points.front();
+    const auto &jointNames = combinedJointTrajectory.joint_names;
+    if(firstPoint.positions.size() != jointNames.size())
     {
-        RCLCPP_ERROR(
-            logger,
-            "Could not obtain current robot state before execution"
-        );
-
+        RCLCPP_ERROR(logger, "First trajectory point has invalid joint data");
         return false;
     }
 
-    const auto &firstPoint =
-        combinedJointTrajectory.points.front();
-
-    if(firstPoint.positions.size() !=
-       combinedJointTrajectory.joint_names.size())
-    {
-        RCLCPP_ERROR(
-            logger,
-            "First trajectory point has invalid joint data"
-        );
-
-        return false;
-    }
-
+    // The controller can report success before reaching MoveIt's start tolerance.
+    constexpr double START_SETTLED_TOLERANCE = 0.005;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     double maxStartError = 0.0;
     std::string worstStartJoint;
-
-    for(std::size_t j = 0;
-        j < combinedJointTrajectory.joint_names.size();
-        ++j)
+    bool reportedSettling = false;
+    while(rclcpp::ok())
     {
-        const std::string &jointName =
-            combinedJointTrajectory.joint_names[j];
-
-        double actual =
-            currentState->getVariablePosition(
-                jointName
-            );
-
-        double planned =
-            firstPoint.positions[j];
-
-        double error =
-            std::abs(actual - planned);
-
-        if(error > maxStartError)
+        const auto currentState = gripper_group_interface->getCurrentState(1.0);
+        if(!currentState)
         {
-            maxStartError = error;
-            worstStartJoint = jointName;
+            RCLCPP_ERROR(logger, "Could not obtain current robot state before execution");
+            return false;
         }
-    }
 
-    RCLCPP_WARN(
-        logger,
-        "Initial physical -> planned start error: "
-        "%.8f rad on joint %s",
-        maxStartError,
-        worstStartJoint.c_str()
-    );
+        maxStartError = 0.0;
+        for(std::size_t j = 0; j < jointNames.size(); ++j)
+        {
+            const double error = std::abs(currentState->getVariablePosition(jointNames[j]) -
+                                          firstPoint.positions[j]);
+            if(error > maxStartError)
+            {
+                maxStartError = error;
+                worstStartJoint = jointNames[j];
+            }
+        }
+
+        if(!waitForStart || maxStartError <= START_SETTLED_TOLERANCE)
+            break;
+
+        if(std::chrono::steady_clock::now() >= deadline)
+        {
+            RCLCPP_ERROR(logger, "Arm did not settle at raster start: %s is %.6f rad from target",
+                         worstStartJoint.c_str(), maxStartError);
+            return false;
+        }
+        if(!reportedSettling)
+        {
+            RCLCPP_INFO(logger, "Waiting for the raster start: %s is %.6f rad from target",
+                        worstStartJoint.c_str(), maxStartError);
+            reportedSettling = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if(!rclcpp::ok())
+        return false;
+
+    RCLCPP_INFO(logger, "Initial physical -> planned start error: %.8f rad on joint %s",
+                maxStartError, worstStartJoint.c_str());
 
     /* ============================================================
        EXECUTE THE COMPLETE PATH ONCE
@@ -1507,7 +1495,7 @@ bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints,
     {
         RCLCPP_ERROR(
             logger,
-            "Combined trajectory execution FAILED"
+            "Combined trajectory execution failed (MoveIt code %d)", result.val
         );
 
         return false;

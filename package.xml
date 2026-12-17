@@ -13,12 +13,20 @@
   <depend>std_msgs</depend>
   <depend>trajectory_msgs</depend>
   <depend>moveit_ros_planning_interface</depend>
+  <depend>moveit_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>geometric_shapes</depend>
   <depend>tf2_geometry_msgs</depend>
   <depend>tf2_eigen</depend>
   <depend>tf2</depend>
   <exec_depend>python3-open3d</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend>
+  <exec_depend>rosgraph_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>rviz2</exec_depend>
   <depend>visualization_msgs</depend>
 
   <depend>tf2_ros</depend>

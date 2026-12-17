@@ -1,6 +1,10 @@
 #include "rasterPlanning.hpp"
 
+#include <moveit/robot_state/conversions.hpp>
 #include <moveit/robot_state/robot_state.hpp>
+#include <moveit_msgs/srv/get_position_ik.hpp>
+#include <moveit_msgs/srv/get_state_validity.hpp>
+#include <optional>
 #include <Eigen/Geometry>
 
 #include <algorithm>
@@ -21,35 +25,26 @@
    All lengths in meters, speeds in m/s, times in seconds.
    ================================================================ */
 
-// true  = coarse/fast settings for Gazebo development (~1 min per face)
-// false = real scan settings
-constexpr bool RASTER_TEST_MODE = true;
-
-// maximum distance between two neighbouring raster lines
-// (depends on the probe footprint -> update when the probe is known)
-constexpr double INDEX_STEP = RASTER_TEST_MODE ? 0.050 : 0.005;
-// constant probe tip speed while scanning
-constexpr double SCAN_SPEED = RASTER_TEST_MODE ? 0.050 : 0.010;
+constexpr double DEFAULT_INDEX_STEP = 0.005;
+constexpr double DEFAULT_SCAN_SPEED = 0.10;
+constexpr double TRANSFER_PLANNING_TIME = 1.0;
+constexpr double SCAN_START_PLANNING_TIME = 3.0;
+constexpr int MAX_TRANSFER_PLANS_PER_PIECE = 4;
+constexpr double MIN_PATCH_AREA = 1e-4;
 
 // distance between two points along a raster line
 constexpr double SAMPLE_DS = 0.001;
 // lines start/end this far inside the patch border (ECT edge effect zone)
 constexpr double EDGE_MARGIN = 0.005;
-// a line is extended this far before/after its scan region (ROI);
-// the part beyond the patch border continues in the surface plane (air)
-constexpr double RUN_IN = 0.010;
-// duration of a min-jerk speed ramp (0 -> SCAN_SPEED and back)
+// Duration of a min-jerk speed ramp at each end of a scan.
 constexpr double RAMP_TIME = 0.5;
 // probe tip speed for lift / transfer / lower moves
-constexpr double JUMP_SPEED = 0.030;
+constexpr double JUMP_SPEED = 0.30;
 
 // neighbouring triangles belong to the same patch if their normals differ less than this
 constexpr double PATCH_ANGLE_DEG = 30.0;
 // ...and if the triangle normal differs less than this from the patch mean normal
 constexpr double PATCH_MAX_DEV_DEG = 30.0;
-// smaller patches are skipped (mesh slivers, flipped triangles)
-constexpr double MIN_PATCH_AREA = 2.0 * INDEX_STEP * INDEX_STEP;
-
 // false: probe twist fixed relative to the part on every line (round probe)
 // true : probe rotated 180 deg on reversed lines, so it always has the same
 //        orientation relative to the motion (directional / differential probe)
@@ -69,14 +64,16 @@ constexpr double MAX_JOINT_STEP = 0.2;           // [rad]
 constexpr double JOINT_VEL_SCALE = 0.5;
 // minimum time between two trajectory points
 constexpr double MIN_DT = 0.001;
-// timeout of the cheap IK pre-check before expensive planning
-// (too short -> reachable starts are skipped falsely; too long -> slow on unreachable faces)
 constexpr double IK_TIMEOUT = 0.05;
-
-// mesh [mm] -> base_link [m]. MUST match cube_joint in urdf/ur5e_cube.urdf.xacro
-// and the transform used in the rest of the project: (-x, -y + 0.65, z)
-constexpr double MESH_SCALE = 0.001;
-constexpr double MESH_OFFSET_Y = 0.65;
+constexpr double DEFAULT_TRANSFER_PAN_LIMIT = M_PI / 2.0;
+constexpr double TRANSFER_PAN_DETOUR = 0.35;
+constexpr int MAX_IK_GAP_SAMPLES = 5;
+constexpr double BRIDGE_POSITION_TOLERANCE = 0.0005;
+constexpr double BRIDGE_ORIENTATION_TOLERANCE = 2.0 * M_PI / 180.0;
+constexpr double BRIDGE_COLLISION_STEP = 0.02;
+constexpr char SHOULDER_PAN[] = "shoulder_pan_joint";
+constexpr char WRIST_3[] = "wrist_3_joint";
+constexpr double AXIAL_YAW_OPTIONS[] = {0.0, M_PI / 2.0, -M_PI / 2.0, M_PI};
 
 namespace
 {
@@ -85,7 +82,7 @@ namespace
    DATA
    ================================================================ */
 
-enum class Zone { AIR, EDGE, ROI };
+enum class Zone { EDGE, ROI };
 
 struct SurfacePoint
 {
@@ -113,6 +110,7 @@ struct Patch
     std::vector<int> triangles;
     Eigen::Vector3d normal = Eigen::Vector3d::Zero();   // area-weighted mean
     double area = 0.0;
+    double baseDistance = std::numeric_limits<double>::infinity();
     Eigen::Vector3d u = Eigen::Vector3d::UnitX();       // scan direction
     Eigen::Vector3d v = Eigen::Vector3d::UnitY();       // index direction
     double lineSpacing = 0.0;
@@ -161,11 +159,24 @@ struct TimingInfo
    ================================================================ */
 
 // robot state at the end of everything planned so far (virtual, robot does not move)
-std::shared_ptr<moveit::core::RobotState> virtualState;
+moveit::core::RobotState *virtualState = nullptr;
 const moveit::core::JointModelGroup *jointGroup = nullptr;
 std::unordered_map<std::string, double> jointVelLimit;
-// true after a scan line: the next motion must start with a lift
-bool robotOnSurface = false;
+Eigen::Isometry3d workpieceInBase = Eigen::Isometry3d::Identity();
+double indexStep = DEFAULT_INDEX_STEP;
+double scanSpeed = DEFAULT_SCAN_SPEED;
+double standoff = RASTER_DEFAULT_STANDOFF;
+double probeLength = PEN_LENGTH;
+bool flipNormals = false;
+bool noBreak = false;
+bool freeYaw = false;
+double transferPanLimit = DEFAULT_TRANSFER_PAN_LIMIT;
+bool limitShoulderPan = false;
+using GetPositionIK = moveit_msgs::srv::GetPositionIK;
+std::weak_ptr<rclcpp::Client<GetPositionIK>> ikClient;
+using GetStateValidity = moveit_msgs::srv::GetStateValidity;
+std::weak_ptr<rclcpp::Client<GetStateValidity>> stateValidityClient;
+bool ikServiceFailed = false;
 
 /* ================================================================
    SMALL HELPERS
@@ -188,19 +199,14 @@ unsigned int triVertex(int t, int k)
 
 Eigen::Vector3d meshVertex(unsigned int index)
 {
-    return Eigen::Vector3d(
-        -mesh->vertices[index * 3 + 0] * MESH_SCALE,
-        -mesh->vertices[index * 3 + 1] * MESH_SCALE + MESH_OFFSET_Y,
-         mesh->vertices[index * 3 + 2] * MESH_SCALE);
+    const Eigen::Map<const Eigen::Vector3d> vertex(mesh->vertices + index * 3);
+    return workpieceInBase * (0.001 * vertex);
 }
 
-// same sign convention as orientationFor() in pathPlanning.cpp
 Eigen::Vector3d meshTriangleNormal(int t)
 {
-    Eigen::Vector3d n(
-        -mesh->triangle_normals[t * 3 + 0],
-        -mesh->triangle_normals[t * 3 + 1],
-         mesh->triangle_normals[t * 3 + 2]);
+    const Eigen::Map<const Eigen::Vector3d> normal(mesh->triangle_normals + t * 3);
+    const Eigen::Vector3d n = (flipNormals ? -1.0 : 1.0) * workpieceInBase.linear() * normal;
     const double len = n.norm();
     if(!std::isfinite(len) || len < 1e-12)
         return Eigen::Vector3d::Zero();
@@ -215,11 +221,37 @@ double triangleArea(int t)
     return 0.5 * (b - a).cross(c - a).norm();
 }
 
+// Distance from the base_link origin to the nearest point of the triangle.
+double triangleBaseDistance(int t)
+{
+    const Eigen::Vector3d a = meshVertex(triVertex(t, 0));
+    const Eigen::Vector3d b = meshVertex(triVertex(t, 1));
+    const Eigen::Vector3d c = meshVertex(triVertex(t, 2));
+    const Eigen::Vector3d normal = (b - a).cross(c - a);
+    if(normal.squaredNorm() > 1e-20)
+    {
+        const Eigen::Vector3d projected = normal * (a.dot(normal) / normal.squaredNorm());
+        if((b - a).cross(projected - a).dot(normal) >= 0.0 &&
+           (c - b).cross(projected - b).dot(normal) >= 0.0 &&
+           (a - c).cross(projected - c).dot(normal) >= 0.0)
+            return projected.norm();
+    }
+
+    auto edgeDistance = [](const Eigen::Vector3d &start, const Eigen::Vector3d &end)
+    {
+        const Eigen::Vector3d edge = end - start;
+        if(edge.squaredNorm() == 0.0)
+            return start.norm();
+        const double fraction = std::clamp(-start.dot(edge) / edge.squaredNorm(), 0.0, 1.0);
+        return (start + fraction * edge).norm();
+    };
+    return std::min({edgeDistance(a, b), edgeDistance(b, c), edgeDistance(c, a)});
+}
+
 const char *zoneName(Zone z)
 {
     switch(z)
     {
-        case Zone::AIR:  return "AIR";
         case Zone::EDGE: return "EDGE";
         default:         return "SCAN";
     }
@@ -240,17 +272,18 @@ Eigen::Isometry3d forwardKinematics(const std::vector<double> &positions)
     moveit::core::RobotState st(*virtualState);
     st.setJointGroupPositions(jointGroup, positions);
     st.update();
-    return st.getGlobalLinkTransform("tool0");
+    return st.getGlobalLinkTransform("base_link").inverse() * st.getGlobalLinkTransform("tool0");
 }
 
 Eigen::Vector3d tipOf(const Eigen::Isometry3d &tool0)
 {
-    return tool0.translation() + tool0.linear().col(2) * PEN_LENGTH;
+    return tool0.translation() + tool0.linear().col(2) * probeLength;
 }
 
 Eigen::Isometry3d virtualTool0()
 {
-    return virtualState->getGlobalLinkTransform("tool0");
+    return virtualState->getGlobalLinkTransform("base_link").inverse() *
+           virtualState->getGlobalLinkTransform("tool0");
 }
 
 geometry_msgs::msg::Pose toPoseMsg(const Eigen::Isometry3d &T)
@@ -288,9 +321,21 @@ geometry_msgs::msg::Pose toolPoseFor(const Eigen::Vector3d &tip,
     T.linear().col(0) = x;
     T.linear().col(1) = y;
     T.linear().col(2) = z;
-    // tip = tool0 + z * PEN_LENGTH
-    T.translation() = tip - z * PEN_LENGTH;
+    // tip = tool0 + z * probeLength
+    T.translation() = tip - z * probeLength;
     return toPoseMsg(T);
+}
+
+// Reorient about the probe axis, keeping the tool origin and probe tip fixed.
+geometry_msgs::msg::Pose axialYawPose(geometry_msgs::msg::Pose target,
+                                     const Eigen::Isometry3d &reference, double yaw)
+{
+    const auto &q = target.orientation;
+    const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+    const Eigen::Vector3d axis = rotation * Eigen::Vector3d::UnitZ();
+    const Eigen::Vector3d origin(target.position.x, target.position.y, target.position.z);
+    const Eigen::Vector3d xDir = Eigen::AngleAxisd(yaw, axis) * reference.linear().col(0);
+    return toolPoseFor(origin + probeLength * axis, -axis, xDir);
 }
 
 // same orientation, position moved by `offset`
@@ -302,10 +347,65 @@ geometry_msgs::msg::Pose shiftedPose(geometry_msgs::msg::Pose p, const Eigen::Ve
     return p;
 }
 
-bool ikReachable(const geometry_msgs::msg::Pose &pose)
+// A revolute joint can represent the same pose one turn away. Use the
+// nearest representation within its physical joint limits.
+void unwrapJointAngles(moveit::core::RobotState &state, const moveit::core::RobotState &reference)
 {
-    moveit::core::RobotState st(*virtualState);
-    return st.setFromIK(jointGroup, pose, "tool0", IK_TIMEOUT);
+    constexpr double turn = 2.0 * M_PI;
+    const auto &model = state.getRobotModel();
+    for(const auto &name : jointGroup->getVariableNames())
+    {
+        if(model->getJointOfVariable(name)->getType() != moveit::core::JointModel::REVOLUTE)
+            continue;
+        const double value = state.getVariablePosition(name);
+        const double near = reference.getVariablePosition(name);
+        double turns = std::round((near - value) / turn);
+        const auto &bounds = model->getVariableBounds(name);
+        if(bounds.position_bounded_)
+        {
+            const double lower = std::ceil((bounds.min_position_ - value) / turn);
+            const double upper = std::floor((bounds.max_position_ - value) / turn);
+            if(lower > upper)
+                continue;
+            turns = std::clamp(turns, lower, upper);
+        }
+        state.setVariablePosition(name, value + turns * turn);
+    }
+    state.update();
+}
+
+std::optional<moveit::core::RobotState> collisionFreeIK(const geometry_msgs::msg::Pose &pose,
+                                                       const moveit::core::RobotState &seed)
+{
+    auto request = std::make_shared<GetPositionIK::Request>();
+    auto &ik = request->ik_request;
+    ik.group_name = jointGroup->getName();
+    ik.ik_link_name = "tool0";
+    ik.pose_stamped.header.frame_id = "base_link";
+    ik.pose_stamped.pose = pose;
+    ik.avoid_collisions = true;
+    ik.timeout = rclcpp::Duration::from_seconds(IK_TIMEOUT);
+    moveit::core::robotStateToRobotStateMsg(seed, ik.robot_state);
+
+    const auto client = ikClient.lock();
+    auto pending = client->async_send_request(request);
+    if(pending.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+    {
+        client->remove_pending_request(pending);
+        RCLCPP_ERROR(node->get_logger(), "MoveIt compute_ik service stopped responding");
+        ikServiceFailed = true;
+        return std::nullopt;
+    }
+    const auto response = pending.get();
+    if(response->error_code.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS)
+        return std::nullopt;
+
+    moveit::core::RobotState solution(seed);
+    moveit::core::robotStateMsgToRobotState(response->solution, solution);
+    unwrapJointAngles(solution, seed);
+    if(!solution.satisfiesBounds(jointGroup))
+        return std::nullopt;
+    return solution;
 }
 
 /* ================================================================
@@ -627,8 +727,7 @@ std::vector<SurfacePoint> resample(const std::vector<SurfacePoint> &in, double d
     return out;
 }
 
-// orients the polyline along +u, marks EDGE / ROI zones and adds the
-// run-in / run-out (beyond the patch border: AIR, continuing the end tangent)
+// Orient the line along +u and offset each probe tip along the local normal.
 LinePiece buildPiece(std::vector<SurfacePoint> pts, const Eigen::Vector3d &u)
 {
     LinePiece piece;
@@ -641,57 +740,21 @@ LinePiece buildPiece(std::vector<SurfacePoint> pts, const Eigen::Vector3d &u)
     std::vector<double> s(pts.size(), 0.0);
     for(std::size_t i = 1; i < pts.size(); ++i)
         s[i] = s[i - 1] + (pts[i].p - pts[i - 1].p).norm();
-    const double L = s.back();
-
-    // no scan region left after the margins -> nothing to scan
-    if(L <= 2.0 * EDGE_MARGIN)
+    const double length = s.back();
+    if(length <= 2.0 * EDGE_MARGIN)
         return piece;
-
-    const double startS = std::max(0.0, EDGE_MARGIN - RUN_IN);
-    const double endS = std::min(L, L - EDGE_MARGIN + RUN_IN);
-    const double extra = std::max(0.0, RUN_IN - EDGE_MARGIN);
-    const int nExt = static_cast<int>(std::lround(extra / SAMPLE_DS));
-
-    auto tangent = [&](std::size_t a, std::size_t b, const Eigen::Vector3d &n)
-    {
-        Eigen::Vector3d t = pts[b].p - pts[a].p;
-        t -= t.dot(n) * n;
-        return Eigen::Vector3d(t.normalized());
-    };
-
-    const Eigen::Vector3d n0 = pts.front().n;
-    const Eigen::Vector3d n1 = pts.back().n;
-    const Eigen::Vector3d t0 = tangent(0, 1, n0);
-    const Eigen::Vector3d t1 = tangent(pts.size() - 2, pts.size() - 1, n1);
-
-    for(int k = nExt; k >= 1; --k)
-    {
-        piece.pos.push_back(pts.front().p - t0 * (k * SAMPLE_DS));
-        piece.nrm.push_back(n0);
-        piece.zone.push_back(Zone::AIR);
-    }
 
     for(std::size_t i = 0; i < pts.size(); ++i)
     {
-        if(s[i] < startS - 1e-9 || s[i] > endS + 1e-9)
-            continue;
-        const bool edge = s[i] < EDGE_MARGIN - 1e-9 || s[i] > L - EDGE_MARGIN + 1e-9;
-        piece.pos.push_back(pts[i].p);
+        const bool edge = s[i] < EDGE_MARGIN || s[i] > length - EDGE_MARGIN;
+        piece.pos.push_back(pts[i].p + standoff * pts[i].n);
         piece.nrm.push_back(pts[i].n);
         piece.zone.push_back(edge ? Zone::EDGE : Zone::ROI);
     }
-
-    for(int k = 1; k <= nExt; ++k)
-    {
-        piece.pos.push_back(pts.back().p + t1 * (k * SAMPLE_DS));
-        piece.nrm.push_back(n1);
-        piece.zone.push_back(Zone::AIR);
-    }
-
     return piece;
 }
 
-// first and last line EDGE_MARGIN inside the border, spacing <= INDEX_STEP
+// First and last line EDGE_MARGIN inside the border, spacing <= indexStep.
 void buildPatchLines(Patch &patch)
 {
     auto logger = rclcpp::get_logger("rasterLines");
@@ -706,19 +769,14 @@ void buildPatchLines(Patch &patch)
     }
 
     const double range = (vmax - vmin) - 2.0 * EDGE_MARGIN;
-    if(range < 0.0)
+    if(range <= 1e-9)
     {
         RCLCPP_WARN(logger, "patch %d is narrower than 2*EDGE_MARGIN -> no lines", patch.id);
         return;
     }
 
-    int lineCount = 1;
-    double spacing = INDEX_STEP;
-    if(range > 1e-9)
-    {
-        lineCount = static_cast<int>(std::ceil(range / INDEX_STEP - 1e-9)) + 1;
-        spacing = range / (lineCount - 1);
-    }
+    const int lineCount = 1 + std::max(1, static_cast<int>(std::ceil(range / indexStep - 1e-9)));
+    const double spacing = range / (lineCount - 1);
     patch.lineSpacing = spacing;
 
     for(int i = 0; i < lineCount; ++i)
@@ -902,16 +960,84 @@ bool planCartesianFull(const geometry_msgs::msg::Pose &target, moveit_msgs::msg:
     return fraction >= 0.999 && !truncated && !traj.joint_trajectory.points.empty();
 }
 
-bool planTransferOMPL(const geometry_msgs::msg::Pose &target, moveit_msgs::msg::RobotTrajectory &traj)
+bool transferPanAcceptable(const moveit_msgs::msg::RobotTrajectory &traj)
 {
-    gripper_group_interface->setStartState(*virtualState);
-    gripper_group_interface->setPoseTarget(target);
-    moveit::planning_interface::MoveGroupInterface::Plan plan;
-    const bool ok = static_cast<bool>(gripper_group_interface->plan(plan));
-    gripper_group_interface->clearPoseTargets();
-    if(!ok || plan.trajectory.joint_trajectory.points.empty())
+    if(!limitShoulderPan)
+        return true;
+    const auto &jt = traj.joint_trajectory;
+    const auto pan = std::find(jt.joint_names.begin(), jt.joint_names.end(), SHOULDER_PAN);
+    if(pan == jt.joint_names.end())
         return false;
-    traj = plan.trajectory;
+    const auto index = std::distance(jt.joint_names.begin(), pan);
+    double lower = virtualState->getVariablePosition(SHOULDER_PAN);
+    double upper = lower;
+    for(const auto &point : jt.points)
+    {
+        lower = std::min(lower, point.positions[index]);
+        upper = std::max(upper, point.positions[index]);
+    }
+    return upper - lower <= transferPanLimit + 1e-6;
+}
+
+bool planTransferOMPL(const geometry_msgs::msg::Pose &target,
+                      moveit_msgs::msg::RobotTrajectory &traj,
+                      int &remainingAttempts)
+{
+    if(remainingAttempts <= 0)
+        return false;
+
+    auto goal = collisionFreeIK(target, *virtualState);
+    const double startPan = limitShoulderPan ? virtualState->getVariablePosition(SHOULDER_PAN) : 0.0;
+    auto fitsPan = [&]()
+    {
+        return goal && (!limitShoulderPan ||
+                        std::abs(goal->getVariablePosition(SHOULDER_PAN) - startPan) < transferPanLimit);
+    };
+    if(limitShoulderPan && !fitsPan())
+    {
+        for(double offset : {-0.5, 0.5})
+        {
+            if(ikServiceFailed)
+                break;
+            moveit::core::RobotState hint(*virtualState);
+            hint.setVariablePosition(SHOULDER_PAN, startPan + offset);
+            hint.enforceBounds(jointGroup);
+            goal = collisionFreeIK(target, hint);
+            if(goal)
+                unwrapJointAngles(*goal, *virtualState);
+            if(fitsPan())
+                break;
+        }
+    }
+    if(!fitsPan())
+        return false;
+
+    moveit_msgs::msg::Constraints constraints;
+    if(limitShoulderPan)
+    {
+        const double goalPan = goal->getVariablePosition(SHOULDER_PAN);
+        const double travel = std::abs(goalPan - startPan);
+
+        moveit_msgs::msg::JointConstraint pan;
+        pan.joint_name = SHOULDER_PAN;
+        pan.position = (startPan + goalPan) / 2.0;
+        const double margin = std::min(TRANSFER_PAN_DETOUR, (transferPanLimit - travel) / 2.0);
+        pan.tolerance_above = pan.tolerance_below = travel / 2.0 + margin;
+        pan.weight = 1.0;
+        constraints.joint_constraints.push_back(pan);
+    }
+
+    --remainingAttempts;
+    gripper_group_interface->setStartState(*virtualState);
+    if(!gripper_group_interface->setJointValueTarget(*goal))
+        return false;
+    MoveGroupInterface::Plan plan;
+    gripper_group_interface->setPathConstraints(constraints);
+    const auto result = gripper_group_interface->plan(plan);
+    gripper_group_interface->clearPathConstraints();
+    if(!result || plan.trajectory.joint_trajectory.points.empty() || !transferPanAcceptable(plan.trajectory))
+        return false;
+    traj = std::move(plan.trajectory);
     return true;
 }
 
@@ -925,70 +1051,69 @@ void stageSegment(Segment &seg, std::vector<Segment> &out)
     out.push_back(seg);
 }
 
-// lift JUMP_LIFT away from the surface at the current virtual pose
+// Retract along the probe axis before trying a transfer.
 bool planLift(std::vector<Segment> &out)
 {
     const Eigen::Isometry3d T = virtualTool0();
     const Eigen::Vector3d normal = -T.linear().col(2);
-    const geometry_msgs::msg::Pose up = shiftedPose(toPoseMsg(T), normal * JUMP_LIFT);
-
-    Segment seg;
-    seg.targetPose = up;
-    seg.type = "LIFT";
-    if(planCartesianFull(up, seg.trajectory))
+    for(double distance : {JUMP_LIFT, JUMP_LIFT / 2.0, JUMP_LIFT / 4.0})
     {
-        retimeByTipArcLength(seg.trajectory, JUMP_SPEED);
+        Segment seg;
+        seg.targetPose = shiftedPose(toPoseMsg(T), normal * distance);
+        seg.type = "LIFT";
         seg.note = "lift";
+        if(planCartesianFull(seg.targetPose, seg.trajectory))
+        {
+            retimeByTipArcLength(seg.trajectory, JUMP_SPEED);
+            stageSegment(seg, out);
+            return true;
+        }
     }
-    else if(planTransferOMPL(up, seg.trajectory))
-    {
-        seg.note = "lift_ompl";
-    }
-    else
-    {
-        return false;
-    }
-    stageSegment(seg, out);
-    return true;
+    return false;
 }
 
-// lift (if on the surface) -> move above target -> lower onto target
+// Transfer above the next line, then descend along the probe axis.
 bool planApproach(const geometry_msgs::msg::Pose &target,
                   const Eigen::Vector3d &targetNormal,
-                  std::vector<Segment> &out)
+                  std::vector<Segment> &out, int &remainingAttempts)
 {
-    if(robotOnSurface && !planLift(out))
-        return false;
-
-    const geometry_msgs::msg::Pose above = shiftedPose(target, targetNormal * JUMP_LIFT);
-
-    Segment transfer;
-    transfer.targetPose = above;
-    transfer.type = "LIFT";
-    if(planCartesianFull(above, transfer.trajectory))
+    const moveit::core::RobotState start(*virtualState);
+    for(double clearance : {JUMP_LIFT, JUMP_LIFT / 2.0, JUMP_LIFT / 4.0})
     {
-        retimeByTipArcLength(transfer.trajectory, JUMP_SPEED);
-        transfer.note = "transfer";
-    }
-    else if(planTransferOMPL(above, transfer.trajectory))
-    {
-        transfer.note = "transfer_ompl";
-    }
-    else
-    {
-        return false;
-    }
-    stageSegment(transfer, out);
+        Segment transfer;
+        transfer.targetPose = shiftedPose(target, targetNormal * clearance);
+        transfer.type = "LIFT";
+        if(planCartesianFull(transfer.targetPose, transfer.trajectory) &&
+           transferPanAcceptable(transfer.trajectory))
+        {
+            retimeByTipArcLength(transfer.trajectory, JUMP_SPEED);
+            transfer.note = "transfer";
+        }
+        else if(planTransferOMPL(transfer.targetPose, transfer.trajectory, remainingAttempts))
+        {
+            transfer.note = "transfer_ompl";
+        }
+        else
+        {
+            continue;
+        }
+        stageSegment(transfer, out);
 
-    Segment lower;
-    lower.targetPose = target;
-    lower.type = "LIFT";
-    lower.note = "lower";
-    if(!planCartesianFull(target, lower.trajectory))
-        return false;
-    retimeByTipArcLength(lower.trajectory, JUMP_SPEED);
-    stageSegment(lower, out);
-    return true;
+        Segment lower;
+        lower.targetPose = target;
+        lower.type = "LIFT";
+        lower.note = "lower";
+        if(planCartesianFull(target, lower.trajectory))
+        {
+            retimeByTipArcLength(lower.trajectory, JUMP_SPEED);
+            stageSegment(lower, out);
+            return true;
+        }
+
+        *virtualState = start;
+        out.clear();
+    }
+    return false;
 }
 
 // appends the segment to the patch plan; the virtual state was already advanced
@@ -1049,6 +1174,156 @@ void commitScanLine(PatchPlan &plan, const Segment &line, const TimingInfo &timi
    SCANNING A LINE PIECE
    ================================================================ */
 
+bool collisionFreeState(moveit::core::RobotState &state)
+{
+    if(!state.satisfiesBounds(jointGroup))
+        return false;
+    auto request = std::make_shared<GetStateValidity::Request>();
+    request->group_name = jointGroup->getName();
+    moveit::core::robotStateToRobotStateMsg(state, request->robot_state);
+
+    const auto client = stateValidityClient.lock();
+    auto pending = client->async_send_request(request);
+    if(pending.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+    {
+        client->remove_pending_request(pending);
+        RCLCPP_ERROR(node->get_logger(), "MoveIt check_state_validity service stopped responding");
+        ikServiceFailed = true;
+        return false;
+    }
+    return pending.get()->valid;
+}
+
+bool followsScanPose(const Eigen::Isometry3d &actual, const Eigen::Vector3d &targetPosition,
+                     const Eigen::Quaterniond &targetRotation)
+{
+    const Eigen::Vector3d axis = targetRotation * Eigen::Vector3d::UnitZ();
+    const Eigen::Vector3d targetTip = targetPosition + probeLength * axis;
+    if((tipOf(actual) - targetTip).norm() > BRIDGE_POSITION_TOLERANCE)
+        return false;
+    if(freeYaw)
+        return actual.linear().col(2).dot(axis) >= std::cos(BRIDGE_ORIENTATION_TOLERANCE);
+    return targetRotation.angularDistance(Eigen::Quaterniond(actual.linear())) <=
+           BRIDGE_ORIENTATION_TOLERANCE;
+}
+
+// Interpolate missing samples or a larger joint step only when the resulting
+// motion still follows the raster and every intermediate state is valid.
+bool bridgeScanSamples(const std::vector<geometry_msgs::msg::Pose> &poses,
+                       int first, int last, const std::vector<double> &from,
+                       const std::vector<double> &to, moveit::core::RobotState check)
+{
+    double maxTravel = 0.0;
+    for(std::size_t j = 0; j < from.size(); ++j)
+        maxTravel = std::max(maxTravel, std::abs(to[j] - from[j]));
+    const int intervals = last - first;
+    const int subdivisions = std::max(2, static_cast<int>(
+        std::ceil(maxTravel / (intervals * BRIDGE_COLLISION_STEP))));
+
+    std::vector<double> positions(from.size());
+    for(int sample = first; sample < last; ++sample)
+    {
+        const auto &a = poses[sample];
+        const auto &b = poses[sample + 1];
+        const Eigen::Vector3d aPosition(a.position.x, a.position.y, a.position.z);
+        const Eigen::Vector3d bPosition(b.position.x, b.position.y, b.position.z);
+        const Eigen::Quaterniond aRotation(a.orientation.w, a.orientation.x, a.orientation.y, a.orientation.z);
+        const Eigen::Quaterniond bRotation(b.orientation.w, b.orientation.x, b.orientation.y, b.orientation.z);
+
+        for(int sub = 1; sub <= subdivisions; ++sub)
+        {
+            if(!rclcpp::ok() || ikServiceFailed)
+                return false;
+            if(sample + 1 == last && sub == subdivisions)
+                break;  // the IK service checked the final state
+
+            const double local = static_cast<double>(sub) / subdivisions;
+            const double fraction = (sample - first + local) / intervals;
+            for(std::size_t j = 0; j < positions.size(); ++j)
+                positions[j] = from[j] + fraction * (to[j] - from[j]);
+            check.setJointGroupPositions(jointGroup, positions);
+            check.update();
+
+            const Eigen::Isometry3d actual = check.getGlobalLinkTransform("base_link").inverse() *
+                                             check.getGlobalLinkTransform("tool0");
+            const Eigen::Quaterniond targetRotation = aRotation.slerp(local, bRotation);
+            if(!followsScanPose(actual, aPosition + local * (bPosition - aPosition), targetRotation) ||
+               !collisionFreeState(check))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool extendUnbrokenLine(const std::vector<geometry_msgs::msg::Pose> &poses,
+                        std::vector<trajectory_msgs::msg::JointTrajectoryPoint> &points,
+                        std::vector<int> &sampleOf, moveit::core::RobotState &seed)
+{
+    const int first = sampleOf.back();
+    const int limit = std::min(static_cast<int>(poses.size()) - 1, first + MAX_IK_GAP_SAMPLES + 1);
+    const auto from = points.back().positions;
+    const Eigen::Isometry3d reference = forwardKinematics(from);
+    for(int last = first + 1; last <= limit && rclcpp::ok() && !ikServiceFailed; ++last)
+    {
+        // Retry the next sample with a different seed before looking farther down the line.
+        const int seedCount = last == first + 1 ? (freeYaw ? 4 : 3) : 1;
+        for(int attempt = 0; attempt < seedCount && !ikServiceFailed; ++attempt)
+        {
+            moveit::core::RobotState hint(seed);
+            if(!freeYaw && attempt > 0 && jointGroup->hasJointModel("wrist_2_joint"))
+            {
+                const double offset = attempt == 1 ? 0.35 : -0.35;
+                hint.setVariablePosition("wrist_2_joint", hint.getVariablePosition("wrist_2_joint") + offset);
+                hint.enforceBounds(jointGroup);
+            }
+            const auto pose = freeYaw ? axialYawPose(poses[last], reference, AXIAL_YAW_OPTIONS[attempt]) : poses[last];
+            auto solution = collisionFreeIK(pose, hint);
+            if(!solution)
+                continue;
+            unwrapJointAngles(*solution, seed);
+            std::vector<double> to;
+            solution->copyJointGroupPositions(jointGroup, to);
+            bool checked = false;
+            if(freeYaw && jointGroup->hasJointModel(WRIST_3) &&
+               std::abs(solution->getVariablePosition(WRIST_3) - seed.getVariablePosition(WRIST_3)) > 1e-6)
+            {
+                auto held = *solution;
+                held.setVariablePosition(WRIST_3, seed.getVariablePosition(WRIST_3));
+                held.update();
+                std::vector<double> heldPositions;
+                held.copyJointGroupPositions(jointGroup, heldPositions);
+                const auto &p = pose.position;
+                const auto &q = pose.orientation;
+                if(followsScanPose(forwardKinematics(heldPositions), Eigen::Vector3d(p.x, p.y, p.z),
+                                   Eigen::Quaterniond(q.w, q.x, q.y, q.z)) &&
+                   collisionFreeState(held) && bridgeScanSamples(poses, first, last, from, heldPositions, seed))
+                {
+                    solution = std::move(held);
+                    to = std::move(heldPositions);
+                    checked = true;
+                }
+            }
+            if(!checked && !bridgeScanSamples(poses, first, last, from, to, seed))
+                continue;
+
+            for(int sample = first + 1; sample <= last; ++sample)
+            {
+                const double fraction = static_cast<double>(sample - first) / (last - first);
+                auto &point = points.emplace_back();
+                point.positions.resize(to.size());
+                for(std::size_t j = 0; j < to.size(); ++j)
+                    point.positions[j] = from[j] + fraction * (to[j] - from[j]);
+                sampleOf.push_back(sample);
+            }
+            if(last > first + 1)
+                RCLCPP_INFO(node->get_logger(), "No-break raster bridged %d missing samples", last - first - 1);
+            seed = *solution;
+            return true;
+        }
+    }
+    return false;
+}
+
 void scanPiece(PatchPlan &plan, const Patch &patch, int lineId, const LinePiece &piece, int direction)
 {
     auto logger = rclcpp::get_logger("rasterScan");
@@ -1070,116 +1345,174 @@ void scanPiece(PatchPlan &plan, const Patch &patch, int lineId, const LinePiece 
     for(int i = 0; i < M; ++i)
         poses[i] = toolPoseFor(pos[i], nrm[i], xDir);
 
+    int firstRoi = M;
     int lastRoi = -1;
     for(int i = 0; i < M; ++i)
+    {
         if(zone[i] == Zone::ROI)
+        {
+            firstRoi = std::min(firstRoi, i);
             lastRoi = i;
+        }
+    }
 
     std::vector<char> covered(M, 0);
     const int skip = std::max(1, static_cast<int>(std::lround(RESTART_SKIP / SAMPLE_DS)));
 
     int i = 0;
-    while(rclcpp::ok() && i < M - 1 && i <= lastRoi)
+    auto nextStart = [&]()
     {
-        // cheap check first, OMPL/Cartesian planning is expensive
-        if(!ikReachable(poses[i]))
-        {
+        if(noBreak)
+            i = i < firstRoi ? firstRoi : M;
+        else
             i += skip;
-            continue;
-        }
-
-        const auto savedState = std::make_shared<moveit::core::RobotState>(*virtualState);
-        const bool savedOnSurface = robotOnSurface;
-        auto restore = [&]()
-        {
-            virtualState = std::make_shared<moveit::core::RobotState>(*savedState);
-            robotOnSurface = savedOnSurface;
-        };
-
+    };
+    int remainingAttempts = MAX_TRANSFER_PLANS_PER_PIECE;
+    while(rclcpp::ok() && !ikServiceFailed && i < M - 1 && i <= lastRoi)
+    {
+        const moveit::core::RobotState savedState(*virtualState);
+        const Eigen::Isometry3d reference = virtualTool0();
         std::vector<Segment> approach;
-        if(!planApproach(poses[i], nrm[i], approach))
+        bool approached = false;
+        for(double yaw : AXIAL_YAW_OPTIONS)
         {
-            restore();
-            i += skip;
+            if(ikServiceFailed || !rclcpp::ok())
+                break;
+            const auto target = freeYaw ? axialYawPose(poses[i], reference, yaw) : poses[i];
+            if(collisionFreeIK(target, savedState) && planApproach(target, nrm[i], approach, remainingAttempts))
+            {
+                approached = true;
+                break;
+            }
+            *virtualState = savedState;
+            approach.clear();
+            if(!freeYaw)
+                break;
+        }
+        if(!approached)
+        {
+            nextStart();
             continue;
         }
 
         Segment line;
         line.type = "SCAN";
-        line.targetPose = poses.back();
-        bool truncated = false;
-        const std::vector<geometry_msgs::msg::Pose> linePoses(poses.begin() + i, poses.end());
-        const double fraction = planCartesian(linePoses, line.trajectory, truncated);
-        auto &pts = line.trajectory.joint_trajectory.points;
-        if(fraction <= 0.0 || pts.size() < 2)
+        auto &jt = line.trajectory.joint_trajectory;
+        jt.joint_names = jointGroup->getVariableNames();
+
+        // Solve at each mesh sample. Feeding a sparse retimed trajectory back
+        // into the scan would lose the surface waypoints on curved workpieces.
+        moveit::core::RobotState seed(*virtualState);
+        jt.points.emplace_back();
+        seed.copyJointGroupPositions(jointGroup, jt.points.back().positions);
+        std::vector<int> sampleOf{i};
+        while(sampleOf.back() + 1 < M && rclcpp::ok() && !ikServiceFailed)
         {
-            restore();
-            i += skip;
+            if(noBreak)
+            {
+                if(!extendUnbrokenLine(poses, jt.points, sampleOf, seed))
+                    break;
+                continue;
+            }
+
+            const int sample = sampleOf.back() + 1;
+            const auto solution = collisionFreeIK(poses[sample], seed);
+            if(!solution)
+                break;
+            trajectory_msgs::msg::JointTrajectoryPoint point;
+            solution->copyJointGroupPositions(jointGroup, point.positions);
+            const auto &previous = jt.points.back().positions;
+            if(!std::equal(previous.begin(), previous.end(), point.positions.begin(),
+                           [](double a, double b) { return std::abs(a - b) <= MAX_JOINT_STEP; }))
+                break;
+            jt.points.push_back(std::move(point));
+            sampleOf.push_back(sample);
+            seed = *solution;
+        }
+        if(noBreak && sampleOf.back() < lastRoi)
+        {
+            *virtualState = savedState;
+            nextStart();
             continue;
         }
 
-        const TimingInfo timing = retimeByTipArcLength(line.trajectory, SCAN_SPEED);
+        // A line is usable only if the probe can retract from its endpoint.
+        // Back up a few millimetres if the end lies against a reach limit.
+        std::vector<Segment> retraction;
+        int reached = sampleOf.back();
+        for(int tries = 0; tries < 3 && !ikServiceFailed; ++tries)
+        {
+            if(reached - i < MIN_PROGRESS_SAMPLES ||
+               std::count(zone.begin() + i, zone.begin() + reached + 1, Zone::ROI) < 2)
+                break;
+
+            setVirtualState(jt.points.back().positions);
+            if(planLift(retraction) && !retraction.empty())
+                break;
+            if(tries == 2 || reached - i <= skip)
+                break;
+            const int earlier = noBreak ? std::max(lastRoi, reached - skip) : reached - skip;
+            if(earlier == reached)
+                break;
+            reached = earlier;
+            sampleOf.resize(reached - i + 1);
+            jt.points.resize(sampleOf.size());
+        }
+        if(retraction.empty())
+        {
+            *virtualState = savedState;
+            nextStart();
+            continue;
+        }
+
+        const TimingInfo timing = retimeByTipArcLength(line.trajectory, scanSpeed);
         if(!timing.ok)
         {
-            restore();
-            i += skip;
+            *virtualState = savedState;
+            nextStart();
             continue;
         }
-
-        // trajectory point -> nearest line sample (monotonic search)
-        std::vector<int> sampleOf(pts.size(), i);
-        int cur = i;
-        for(std::size_t k = 0; k < pts.size(); ++k)
+        if(noBreak)
         {
-            int best = cur;
-            double bestD = std::numeric_limits<double>::infinity();
-            for(int m = cur; m < std::min(M, cur + 50); ++m)
-            {
-                const double d = (timing.tips[k] - pos[m]).norm();
-                if(d < bestD)
-                {
-                    bestD = d;
-                    best = m;
-                }
-            }
-            sampleOf[k] = best;
-            cur = best;
+            // Use position-only interpolation for the exact joint segments
+            // checked by bridgeScanSamples. Cubic splines could overshoot them.
+            for(auto &point : jt.points)
+                point.velocities.clear();
         }
-        const int reached = sampleOf.back();
-
-        if(reached - i < MIN_PROGRESS_SAMPLES)
-        {
-            restore();
-            i += skip;
-            continue;
-        }
+        line.targetPose = freeYaw ? toPoseMsg(forwardKinematics(jt.points.back().positions)) : poses[reached];
 
         // commit approach + scan line
         for(const auto &seg : approach)
             commitSegment(plan, seg, lineId, true);
-        setVirtualState(pts.back().positions);
         commitScanLine(plan, line, timing, sampleOf, zone, lineId);
-        robotOnSurface = true;
+        for(const auto &seg : retraction)
+            commitSegment(plan, seg, lineId, true);
 
         for(int m = i; m <= reached; ++m)
             covered[m] = 1;
 
         if(reached >= lastRoi)
-            break;                  // only edge / air left -> no restart needed
+            break;                  // only the edge margin remains
 
         RCLCPP_WARN(logger, "patch %d line %d: unreachable after sample %d/%d, restarting further on",
                     patch.id, lineId, reached, M);
         i = reached + skip;
     }
 
+    if(noBreak && lastRoi >= 0 && !covered[firstRoi])
+        RCLCPP_WARN(logger, "patch %d line %d: no continuous scan and retraction for this piece",
+                    patch.id, lineId);
+
     // log uncovered parts of the scan region and count the covered area
-    int coveredRoi = 0;
+    double coveredLength = 0.0;
     int run = -1;
     for(int m = 0; m <= M; ++m)
     {
         const bool uncoveredRoi = (m < M) && zone[m] == Zone::ROI && !covered[m];
-        if(m < M && zone[m] == Zone::ROI && covered[m])
-            coveredRoi++;
+        if(m > 0 && m < M && covered[m] && covered[m - 1] &&
+           zone[m] == Zone::ROI && zone[m - 1] == Zone::ROI)
+            coveredLength += ((pos[m] - standoff * nrm[m]) -
+                              (pos[m - 1] - standoff * nrm[m - 1])).norm();
 
         if(uncoveredRoi && run < 0)
         {
@@ -1189,11 +1522,13 @@ void scanPiece(PatchPlan &plan, const Patch &patch, int lineId, const LinePiece 
         {
             const double lengthMm = (m - run) * SAMPLE_DS * 1000.0;
             plan.log.push_back({plan.patchId, lineId, "UNCOVERED", plan.clock, plan.clock, pos[run],
-                                "length_mm=" + std::to_string(lengthMm)});
+                                "length_mm=" + std::to_string(lengthMm) +
+                                    (noBreak ? " reason=no_break_piece_unavailable" : "")});
             run = -1;
         }
     }
-    plan.coveredArea += coveredRoi * SAMPLE_DS * patch.lineSpacing;
+    const bool outerLine = lineId == 0 || lineId + 1 == static_cast<int>(patch.lines.size());
+    plan.coveredArea += coveredLength * patch.lineSpacing * (outerLine ? 0.5 : 1.0);
 }
 
 /* ================================================================
@@ -1221,13 +1556,18 @@ int firstNonEmptyLine(const Patch &patch, bool fromLast)
 }
 
 // patch + raster corner whose first sample is closest to the current probe tip
-StartChoice chooseNextPatch(const std::vector<Patch> &patches, const std::vector<int> &todo)
+StartChoice chooseNextPatch(const std::vector<Patch> &patches, const std::vector<int> &todo,
+                           bool startingFromBase)
 {
+    const int first = startingFromBase ? *std::min_element(todo.begin(), todo.end(), [&](int a, int b)
+        { return patches[a].baseDistance < patches[b].baseDistance; }) : -1;
     const Eigen::Vector3d tip = tipOf(virtualTool0());
     StartChoice best;
 
     for(int idx : todo)
     {
+        if(startingFromBase && idx != first)
+            continue;
         const Patch &patch = patches[idx];
         for(bool fromLast : {false, true})
         {
@@ -1262,7 +1602,7 @@ PatchPlan planPatch(const Patch &patch, bool fromLastLine, int startDirection)
     const int n = static_cast<int>(patch.lines.size());
     int direction = startDirection;
 
-    for(int k = 0; k < n && rclcpp::ok(); ++k)
+    for(int k = 0; k < n && rclcpp::ok() && !ikServiceFailed; ++k)
     {
         const int lineId = fromLastLine ? n - 1 - k : k;
         const RasterLine &line = patch.lines[lineId];
@@ -1285,21 +1625,6 @@ PatchPlan planPatch(const Patch &patch, bool fromLastLine, int startDirection)
                     patch.id, k + 1, n, plan.clock);
     }
 
-    // leave the patch lifted
-    if(robotOnSurface)
-    {
-        std::vector<Segment> lift;
-        if(planLift(lift))
-        {
-            for(const auto &seg : lift)
-                commitSegment(plan, seg, -1, true);
-            robotOnSurface = false;
-        }
-        else
-        {
-            RCLCPP_ERROR(logger, "patch %d: final lift could not be planned", patch.id);
-        }
-    }
     return plan;
 }
 
@@ -1336,19 +1661,72 @@ bool runRasterScan(std::atomic<bool> &measuring,
                    double &totalPathLength,
                    std::chrono::steady_clock::time_point &tracingStart,
                    std::chrono::steady_clock::time_point &tracingEnd,
-                   bool &executionAttempted)
+                   bool &executionAttempted,
+                   const Eigen::Isometry3d &meshPose, bool noBreakRequested)
 {
     auto logger = rclcpp::get_logger("rasterScan");
 
-    /* ---------------- planner state ---------------- */
+    workpieceInBase = meshPose;
+    indexStep = node->get_parameter_or("raster_index_step", DEFAULT_INDEX_STEP);
+    scanSpeed = node->get_parameter_or("raster_scan_speed", DEFAULT_SCAN_SPEED);
+    standoff = node->get_parameter_or("raster_standoff", RASTER_DEFAULT_STANDOFF);
+    probeLength = node->get_parameter_or("raster_probe_length", PEN_LENGTH);
+    flipNormals = node->get_parameter_or("raster_flip_normals", false);
+    noBreak = noBreakRequested;
+    freeYaw = noBreak && node->get_parameter_or("raster_free_yaw", false);
+    transferPanLimit = node->get_parameter_or("raster_transfer_pan_limit", DEFAULT_TRANSFER_PAN_LIMIT);
+    if(!std::isfinite(transferPanLimit) || transferPanLimit <= 0.0)
+    {
+        RCLCPP_ERROR(logger, "raster_transfer_pan_limit must be positive (radians)");
+        return false;
+    }
+    const bool planOnly = node->get_parameter_or("raster_plan_only", false);
+    if(!std::isfinite(indexStep) || indexStep < SAMPLE_DS ||
+       !std::isfinite(scanSpeed) || scanSpeed <= 0.0 ||
+       !std::isfinite(standoff) || standoff <= 0.0 ||
+       !std::isfinite(probeLength) || probeLength < 0.0)
+    {
+        RCLCPP_ERROR(logger, "Raster requires index step >= 0.001 m, positive speed and standoff, and nonnegative probe length");
+        return false;
+    }
 
-    auto current = gripper_group_interface->getCurrentState(2.0);
+    gripper_group_interface->setPoseReferenceFrame("base_link");
+    if(!gripper_group_interface->setEndEffectorLink("tool0"))
+    {
+        RCLCPP_ERROR(logger, "Could not set tool0 as the raster planning link");
+        return false;
+    }
+    gripper_group_interface->setMaxVelocityScalingFactor(JOINT_VEL_SCALE);
+    ikServiceFailed = false;
+    const auto client = node->create_client<GetPositionIK>("compute_ik");
+    ikClient = client;
+    if(!client->wait_for_service(std::chrono::seconds(5)))
+    {
+        RCLCPP_ERROR(logger, "MoveIt compute_ik service unavailable");
+        return false;
+    }
+
+    rclcpp::Client<GetStateValidity>::SharedPtr validityClient;
+    if(noBreak)
+    {
+        validityClient = node->create_client<GetStateValidity>("check_state_validity");
+        stateValidityClient = validityClient;
+        if(!validityClient->wait_for_service(std::chrono::seconds(5)))
+        {
+            RCLCPP_ERROR(logger, "No-break raster requires MoveIt check_state_validity");
+            return false;
+        }
+    }
+
+    auto current = gripper_group_interface->getCurrentState(5.0);
     if(!current)
     {
         RCLCPP_ERROR(logger, "Could not get the current robot state");
         return false;
     }
-    virtualState = std::make_shared<moveit::core::RobotState>(*current);
+    // Keep the MoveIt model alive only for this run, before ROS teardown.
+    moveit::core::RobotState planningState(*current);
+    virtualState = &planningState;
     jointGroup = virtualState->getJointModelGroup(gripper_group_interface->getName());
     if(jointGroup == nullptr)
     {
@@ -1356,6 +1734,16 @@ bool runRasterScan(std::atomic<bool> &measuring,
         return false;
     }
 
+    const auto &variables = jointGroup->getVariableNames();
+    const bool applyPanLimit = node->get_parameter_or("raster_limit_pan", true);
+    limitShoulderPan = applyPanLimit &&
+        std::find(variables.begin(), variables.end(), SHOULDER_PAN) != variables.end();
+    RCLCPP_INFO(logger, "Raster no-break %s, probe-axis yaw %s",
+                noBreak ? "enabled" : "disabled", freeYaw ? "free" : "fixed");
+    if(limitShoulderPan)
+        RCLCPP_INFO(logger, "Transfer shoulder-pan limit %.1f deg", transferPanLimit * 180.0 / M_PI);
+    else
+        RCLCPP_WARN(logger, "Extra transfer shoulder-pan limit disabled");
     jointVelLimit.clear();
     const auto model = gripper_group_interface->getRobotModel();
     for(const auto &name : jointGroup->getVariableNames())
@@ -1364,10 +1752,9 @@ bool runRasterScan(std::atomic<bool> &measuring,
         const double vmax = bounds.velocity_bounded_ ? bounds.max_velocity_ : 1.0;
         jointVelLimit[name] = JOINT_VEL_SCALE * vmax;
     }
-    robotOnSurface = false;
 
-    RCLCPP_WARN(logger, "RASTER MODE (%s): INDEX_STEP=%.1f mm, SCAN_SPEED=%.1f mm/s",
-                RASTER_TEST_MODE ? "TEST" : "REAL", INDEX_STEP * 1000.0, SCAN_SPEED * 1000.0);
+    RCLCPP_INFO(logger, "Raster spacing %.1f mm, tip speed %.1f mm/s, tip standoff %.1f mm",
+                indexStep * 1000.0, scanSpeed * 1000.0, standoff * 1000.0);
 
     /* ---------------- patches + lines ---------------- */
 
@@ -1409,6 +1796,8 @@ bool runRasterScan(std::atomic<bool> &measuring,
             patch.u.x(), patch.u.y(), patch.u.z(),
             patch.lines.size(), patch.lineSpacing * 1000.0);
 
+        for(int triangle : patch.triangles)
+            patch.baseDistance = std::min(patch.baseDistance, triangleBaseDistance(triangle));
         todo.push_back(patch.id);
         totalArea += patch.area;
     }
@@ -1423,18 +1812,66 @@ bool runRasterScan(std::atomic<bool> &measuring,
 
     const auto planningStart = std::chrono::steady_clock::now();
     std::vector<PatchPlan> plans;
-
-    while(!todo.empty() && rclcpp::ok())
+    PatchPlan entryPlan;
+    if(node->get_parameter_or("raster_use_scan_start", false))
     {
-        const StartChoice choice = chooseNextPatch(patches, todo);
+        std::vector<double> startJoints;
+        virtualState->copyJointGroupPositions(jointGroup, startJoints);
+        if(!std::equal(startJoints.begin(), startJoints.end(),
+                       SCAN_READY_JOINTS.begin(), SCAN_READY_JOINTS.end(),
+                       [](double a, double b) { return std::abs(a - b) <= 0.001; }))
+        {
+            MoveGroupInterface::Plan entry;
+            gripper_group_interface->setStartState(*virtualState);
+            gripper_group_interface->setPlanningTime(SCAN_START_PLANNING_TIME);
+            if(gripper_group_interface->setJointValueTarget(SCAN_READY_JOINTS) &&
+               gripper_group_interface->plan(entry) &&
+               entry.trajectory.joint_trajectory.points.size() > 1)
+            {
+                Segment segment;
+                segment.trajectory = std::move(entry.trajectory);
+                segment.type = "LIFT";
+                segment.note = "scan_start";
+                setVirtualState(segment.trajectory.joint_trajectory.points.back().positions);
+                segment.targetPose = toPoseMsg(virtualTool0());
+                commitSegment(entryPlan, segment, -1, true);
+            }
+            else
+            {
+                RCLCPP_WARN(logger, "Could not plan to the scan-ready pose. Planning from current joints.");
+            }
+        }
+    }
+    gripper_group_interface->setPlanningTime(TRANSFER_PLANNING_TIME);
+
+    bool startingFromBase = true;
+    while(!todo.empty() && rclcpp::ok() && !ikServiceFailed)
+    {
+        const StartChoice choice = chooseNextPatch(patches, todo, startingFromBase);
         if(choice.patchIndex < 0)
             break;
 
+        if(startingFromBase)
+            RCLCPP_INFO(logger, "Closest remaining patch to robot base: %d (%.0f mm)",
+                        choice.patchIndex, 1000.0 * patches[choice.patchIndex].baseDistance);
         RCLCPP_WARN(logger, "planning patch %d (start %.0f mm away, %s line, direction %+d)",
                     choice.patchIndex, choice.distance * 1000.0,
                     choice.fromLastLine ? "last" : "first", choice.direction);
 
         PatchPlan plan = planPatch(patches[choice.patchIndex], choice.fromLastLine, choice.direction);
+        if(!plan.waypoints.empty() && !entryPlan.waypoints.empty())
+        {
+            for(auto &row : plan.log)
+            {
+                row.tStart += entryPlan.clock;
+                row.tEnd += entryPlan.clock;
+            }
+            entryPlan.log.front().patchId = plan.patchId;
+            plan.log.insert(plan.log.begin(), entryPlan.log.front());
+            plan.waypoints.insert(plan.waypoints.begin(), std::move(entryPlan.waypoints.front()));
+            plan.clock += entryPlan.clock;
+            entryPlan.waypoints.clear();
+        }
         writeSegmentLog(plan);
 
         const Patch &patch = patches[choice.patchIndex];
@@ -1442,7 +1879,8 @@ bool runRasterScan(std::atomic<bool> &measuring,
                     patch.id, plan.waypoints.size(), plan.clock,
                     100.0 * plan.coveredArea / patch.area);
 
-        plans.push_back(plan);
+        startingFromBase = startingFromBase && plan.waypoints.empty();
+        plans.push_back(std::move(plan));
         todo.erase(std::remove(todo.begin(), todo.end(), choice.patchIndex), todo.end());
     }
 
@@ -1453,7 +1891,14 @@ bool runRasterScan(std::atomic<bool> &measuring,
         coveredArea += plan.coveredArea;
         totalDuration += plan.clock;
     }
-    const float coveragePercent = static_cast<float>(100.0 * coveredArea / totalArea);
+    if(!rclcpp::ok() || ikServiceFailed)
+        return false;
+    if(coveredArea <= 0.0)
+    {
+        RCLCPP_ERROR(logger, "No raster scan region could be planned");
+        return false;
+    }
+    const float coveragePercent = static_cast<float>(std::min(100.0, 100.0 * coveredArea / totalArea));
 
     RCLCPP_WARN(logger,
         "RASTER PLANNING FINISHED: %zu patches, scan area coverage %.1f%% "
@@ -1463,9 +1908,12 @@ bool runRasterScan(std::atomic<bool> &measuring,
 
     gripper_group_interface->setStartStateToCurrentState();
 
+    if(planOnly)
+        return true;
+
     /* ---------------- execution, patch by patch ---------------- */
 
-    if(!confirmPathExecution(coveragePercent))
+    if(!confirmPathExecution(coveragePercent, "eligible raster area"))
     {
         RCLCPP_WARN(logger, "raster execution cancelled by user");
         return false;
@@ -1488,7 +1936,7 @@ bool runRasterScan(std::atomic<bool> &measuring,
 
         RCLCPP_WARN(logger, "executing patch %d (%.1f s)", plan.patchId, plan.clock);
         const std::string csv = "final_trajectory_patch" + std::to_string(plan.patchId) + ".csv";
-        if(!executePlannedPath(plan.waypoints, csv))
+        if(!executePlannedPath(plan.waypoints, csv, true))
         {
             // the robot is no longer where the next patch plan starts -> stop
             RCLCPP_ERROR(logger, "patch %d execution FAILED, remaining patches are not executed",

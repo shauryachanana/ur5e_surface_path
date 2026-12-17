@@ -36,7 +36,7 @@ std::vector<Triangle*> vectorOfTriangles;
 std::vector<Triangle*> singleNeighbourTrangles;
 std::vector<Triangle*> doubleNeighbourTriangles;
 
-std::ofstream visited("visited.csv");
+std::ofstream visited;
 
 // ================================================================
 // MESH
@@ -47,8 +47,7 @@ std::string mesh_path =
     ament_index_cpp::get_package_share_directory("ur5e_surface_path") +
     "/meshes/50cmCube.stl";
 
-shapes::Mesh* mesh =
-    shapes::createMeshFromResource(mesh_path);
+shapes::Mesh* mesh = nullptr;
 
 
 // ================================================================
@@ -352,7 +351,6 @@ CoverageResult analyseCoverage(
 int main(int argc, char** argv)
 {
     rclcpp::init(argc, argv);
-    visited << "triangle_id,fraction,executed\n";
 
 
     // ============================================================
@@ -380,6 +378,10 @@ int main(int argc, char** argv)
                 )
         );
 
+
+    const std::string scanMode = node->get_parameter_or<std::string>("mode", "raster");
+    const bool raster = scanMode == "raster" || scanMode == "no_break";
+    const double probeLength = node->get_parameter_or("raster_probe_length", PEN_LENGTH);
 
     // ============================================================
     // TF
@@ -431,9 +433,24 @@ int main(int argc, char** argv)
             visualization_msgs::msg::Marker
         >(
             "tcp_trace_marker",
-            10
+            rclcpp::QoS(1).transient_local()
         );
 
+
+    auto flange_marker_pub = node->create_publisher<visualization_msgs::msg::Marker>(
+        "flange_marker", rclcpp::QoS(1).transient_local());
+    visualization_msgs::msg::Marker flangeMarker;
+    flangeMarker.header.frame_id = "flange";
+    flangeMarker.ns = "flange";
+    flangeMarker.type = visualization_msgs::msg::Marker::SPHERE;
+    flangeMarker.action = visualization_msgs::msg::Marker::ADD;
+    flangeMarker.pose.orientation.w = 1.0;
+    flangeMarker.scale.x = flangeMarker.scale.y = flangeMarker.scale.z = 0.024;
+    flangeMarker.color.r = 1.0;
+    flangeMarker.color.g = 0.55;
+    flangeMarker.color.a = 1.0;
+    flangeMarker.frame_locked = true;
+    flange_marker_pub->publish(flangeMarker);
 
     // ============================================================
     // TCP SAMPLING TIMER
@@ -447,7 +464,7 @@ int main(int argc, char** argv)
             std::chrono::milliseconds(100),
 
             [
-                marker_pub,
+                marker_pub, raster, probeLength,
                 &measuring,
                 &total_path_length,
                 &trace_points
@@ -463,19 +480,31 @@ int main(int argc, char** argv)
                 // Read TCP from TF.
                 // -----------------------------------------------
 
-                // Do not record an invalid zero point if TF fails.
-                if(!getTCPpose())
-                {
-                    return;
-                }
-
-
                 geometry_msgs::msg::Point point;
-
-                point.x = sm.vars.currentTCP[0];
-                point.y = sm.vars.currentTCP[1];
-                point.z = sm.vars.currentTCP[2];
-
+                if(raster)
+                {
+                    try
+                    {
+                        const auto tf = tf_buffer->lookupTransform("base_link", "tool0", tf2::TimePointZero).transform;
+                        const Eigen::Quaterniond q(tf.rotation.w, tf.rotation.x, tf.rotation.y, tf.rotation.z);
+                        const Eigen::Vector3d offset = q * Eigen::Vector3d(0.0, 0.0, probeLength);
+                        point.x = tf.translation.x + offset.x();
+                        point.y = tf.translation.y + offset.y();
+                        point.z = tf.translation.z + offset.z();
+                    }
+                    catch(const tf2::TransformException &)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    if(!getTCPpose())
+                        return;
+                    point.x = sm.vars.currentTCP[0];
+                    point.y = sm.vars.currentTCP[1];
+                    point.z = sm.vars.currentTCP[2];
+                }
 
                 // -----------------------------------------------
                 // Calculate total physical TCP path length.
@@ -643,26 +672,83 @@ int main(int argc, char** argv)
     // MOVEIT
     // ============================================================
 
-    gripper_group_interface =
-        std::make_unique<
-            moveit::planning_interface::
-                MoveGroupInterface
-        >(
-            node,
-            "ur_manipulator"
-        );
+    const auto logger = node->get_logger();
+    auto shutdown = [&]()
+    {
+        gripper_group_interface.reset();
+        spinner->cancel();
+        spinner_thread.join();
+        tcp_marker_timer.reset();
+        marker_pub.reset();
+        flange_marker_pub.reset();
+        tf_listener.reset();
+        tf_buffer.reset();
+        spinner->remove_node(node);
+        node.reset();
+        if(rclcpp::ok())
+            rclcpp::shutdown();
+    };
 
-
+    try
+    {
+        gripper_group_interface =
+            std::make_unique<moveit::planning_interface::MoveGroupInterface>(node, "ur_manipulator");
+    }
+    catch(const std::exception &error)
+    {
+        RCLCPP_ERROR(logger, "MoveIt startup failed: %s. Check robot_description and MoveIt in the same ROS domain.",
+                     error.what());
+        shutdown();
+        return 1;
+    }
     init();
 
-    goHome();
+    std::unique_ptr<shapes::Mesh> workpiece;
+    Eigen::Isometry3d workpieceInBase = Eigen::Isometry3d::Identity();
+    if(raster)
+    {
+        // Use the same collision mesh and placement as the MoveIt robot model.
+        const auto model = gripper_group_interface->getRobotModel();
+        const auto *link = model->getLinkModel("cube");
+        if(link && link->getParentJointModel()->getType() == moveit::core::JointModel::FIXED &&
+           link->getShapes().size() == 1 && model->hasLinkModel("base_link"))
+        {
+            const auto *collisionMesh = dynamic_cast<const shapes::Mesh *>(link->getShapes().front().get());
+            if(collisionMesh)
+            {
+                workpiece.reset(collisionMesh->clone());
+                // Convert units around the STL origin. Mesh::scale scales around
+                // the mesh center and would shift an off-center workpiece.
+                for(std::size_t i = 0; i < 3ULL * workpiece->vertex_count; ++i)
+                    workpiece->vertices[i] *= 1000.0;
+                moveit::core::RobotState state(model);
+                state.setToDefaultValues();
+                state.update();
+                workpieceInBase = state.getGlobalLinkTransform("base_link").inverse() *
+                    state.getGlobalLinkTransform(link) * link->getCollisionOriginTransforms().front();
+            }
+        }
+        if(!workpiece)
+            RCLCPP_ERROR(logger, "Raster requires a fixed cube link with a single collision mesh");
+    }
+    else if(scanMode == "triangles")
+    {
+        visited.open("visited.csv");
+        visited << "triangle_id,fraction,executed\n";
+        workpiece.reset(shapes::createMeshFromResource(mesh_path));
+    }
+    else
+    {
+        RCLCPP_ERROR(logger, "Unknown scan mode '%s'. Use raster, no_break or triangles.", scanMode.c_str());
+    }
 
-
-    auto logger =
-        rclcpp::get_logger(
-            "main"
-        );
-
+    if(!workpiece || workpiece->triangle_count == 0)
+    {
+        RCLCPP_ERROR(logger, "No workpiece triangles available");
+        shutdown();
+        return 1;
+    }
+    mesh = workpiece.get();
 
     // ============================================================
     // EXTRACT TRIANGLES
@@ -682,145 +768,22 @@ int main(int argc, char** argv)
     //     t->triangleEdges[1]->v1, t->triangleEdges[1]->v2,
     //     t->triangleEdges[2]->v1, t->triangleEdges[2]->v2);
 
-    if(vectorOfTriangles.empty())
+    pcl::KdTreeFLANN<pcl::PointXYZ> performance_kdtree;
+    if(!raster)
     {
-        RCLCPP_ERROR(
-            logger,
-            "No triangles extracted from mesh"
-        );
-
-        gripper_group_interface.reset();
-
-        spinner->cancel();
-
-        if(spinner_thread.joinable())
+        // Triangle mode compares measured TCP positions to its triangle-center targets.
+        auto performance_cloud = pcl::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+        performance_cloud->reserve(vectorOfTriangles.size());
+        for(const auto *triangle : vectorOfTriangles)
         {
-            spinner_thread.join();
+            performance_cloud->push_back(pcl::PointXYZ(
+                -0.001f * triangle->centreOfTriangle[0] - PEN_LENGTH * triangle->normal_x,
+                 0.65f - 0.001f * triangle->centreOfTriangle[1] - PEN_LENGTH * triangle->normal_y,
+                 0.001f * triangle->centreOfTriangle[2] + PEN_LENGTH * triangle->normal_z));
         }
-
-        tcp_marker_timer.reset();
-        marker_pub.reset();
-
-        tf_listener.reset();
-        tf_buffer.reset();
-
-        spinner->remove_node(node);
-        node.reset();
-
-        spinner.reset();
-
-        if(rclcpp::ok())
-        {
-            rclcpp::shutdown();
-        }
-
-        return 1;
+        performance_kdtree.setInputCloud(performance_cloud);
+        traced.assign(vectorOfTriangles.size(), false);
     }
-
-
-    // ============================================================
-    // PERFORMANCE CLOUD
-    //
-    // One point corresponding to each triangle centre / TCP target.
-    // ============================================================
-
-    pcl::PointCloud<
-        pcl::PointXYZ
-    >::Ptr performance_cloud(
-        new pcl::PointCloud<
-            pcl::PointXYZ
-        >
-    );
-
-
-    performance_cloud->points.reserve(
-        vectorOfTriangles.size()
-    );
-
-
-    for(const auto& triangle : vectorOfTriangles)
-    {
-        pcl::PointXYZ p;
-
-        p.x =
-            -(
-                triangle->centreOfTriangle[0] *
-                0.001f
-            )
-            -
-            (
-                triangle->normal_x *
-                0.05f
-            );
-
-        p.y =
-            -(
-                triangle->centreOfTriangle[1] *
-                0.001f
-            )
-            +
-            0.65f
-            -
-            (
-                triangle->normal_y *
-                0.05f
-            );
-
-        p.z =
-            (
-                triangle->centreOfTriangle[2] *
-                0.001f
-            )
-            +
-            (
-                triangle->normal_z *
-                0.05f
-            );
-
-        performance_cloud->push_back(
-            p
-        );
-    }
-
-
-    RCLCPP_INFO(
-        logger,
-        "Performance cloud contains %zu points",
-        performance_cloud->size()
-    );
-
-
-    pcl::KdTreeFLANN<
-        pcl::PointXYZ
-    > performance_kdtree;
-
-    performance_kdtree.setInputCloud(
-        performance_cloud
-    );
-
-
-    traced =
-        std::vector<bool>(
-            vectorOfTriangles.size(),
-            false
-        );
-
-
-    // ============================================================
-    // SCAN MODE
-    //
-    // mode:=triangles (default) -> existing triangle tracing below
-    // mode:=raster              -> raster scan (rasterPlanning.cpp)
-    // ============================================================
-
-    const std::string scanMode =
-        node->get_parameter_or<std::string>("mode", "triangles");
-
-    if(scanMode != "triangles" && scanMode != "raster")
-    {
-        RCLCPP_WARN(logger, "unknown mode '%s', using 'triangles'", scanMode.c_str());
-    }
-    RCLCPP_WARN(logger, "scan mode: %s", scanMode.c_str());
 
     // used by the execution and performance sections of both modes
     bool executionSuccessful = false;
@@ -832,7 +795,7 @@ int main(int argc, char** argv)
     std::chrono::steady_clock::time_point
         tracing_end;
 
-    if(scanMode == "raster")
+    if(raster)
     {
         executionSuccessful =
             runRasterScan(
@@ -841,7 +804,8 @@ int main(int argc, char** argv)
                 total_path_length,
                 tracing_start,
                 tracing_end,
-                executionAttempted
+                executionAttempted,
+                workpieceInBase, scanMode == "no_break"
             );
     }
     else
@@ -952,7 +916,7 @@ int main(int argc, char** argv)
         "statemachine started"
     );
 
-    int oldIterations = sm.vars.iterationsBeforeCancel;
+    auto nextStatus = planningStart + std::chrono::seconds(10);
 
     while(rclcpp::ok() && !sm.vars.noReachableTrianglesLeft && !sm.vars.diedAtTheBeginning)
     {
@@ -963,6 +927,13 @@ int main(int argc, char** argv)
         );
         #endif
         
+        if(std::chrono::steady_clock::now() >= nextStatus)
+        {
+            RCLCPP_INFO(logger, "Triangle planning still active: %zu/%zu targets, %zu stored waypoints. Retrying or searching for the next reachable target.",
+                        static_cast<std::size_t>(std::count(traced.begin(), traced.end(), true)),
+                        traced.size(), stackOfReachableWaypoints.size());
+            nextStatus = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        }
         tracingStateMachine_dispatch_event(&sm, tracingStateMachine_EventId_DO);
  
         // one entry into this state == one old startOperation() call
@@ -1026,6 +997,7 @@ int main(int argc, char** argv)
  
         tcp_marker_timer.reset();
         marker_pub.reset();
+        flange_marker_pub.reset();
  
         tf_listener.reset();
         tf_buffer.reset();
@@ -1275,7 +1247,13 @@ int main(int argc, char** argv)
         );
     }
 
-    }   // end of triangle mode (scanMode != "raster")
+    }   // end of triangle mode
+
+    if(raster && !executionAttempted)
+    {
+        shutdown();
+        return executionSuccessful ? 0 : 1;
+    }
 
 
     // ============================================================
@@ -1321,41 +1299,15 @@ int main(int argc, char** argv)
     }
 
 
-    // ============================================================
-    // GEOMETRIC COVERAGE ANALYSIS
-    // ============================================================
-
-    constexpr double COVERAGE_RADIUS_M =
-        0.005;   // 5 mm
-
-    constexpr double INTERPOLATION_STEP_M =
-        0.002;   // 2 mm
-
-
-    RCLCPP_INFO(
-        logger,
-        "Starting geometric coverage analysis..."
-    );
-
-
-    CoverageResult coverage =
-        analyseCoverage(
-            trace_points,
-            performance_kdtree,
-            COVERAGE_RADIUS_M,
-            INTERPOLATION_STEP_M
-        );
-
-
-    // ============================================================
-    // RETURN HOME
-    // ============================================================
-
-    if(rclcpp::ok())
+    CoverageResult coverage;
+    if(!raster)
     {
-        goHome();
+        constexpr double COVERAGE_RADIUS_M = 0.005;
+        constexpr double INTERPOLATION_STEP_M = 0.002;
+        coverage = analyseCoverage(trace_points, performance_kdtree, COVERAGE_RADIUS_M, INTERPOLATION_STEP_M);
+        if(executionSuccessful && rclcpp::ok())
+            goHome();
     }
-
 
     // ============================================================
     // SAVE TCP TRACE CSV
@@ -1432,53 +1384,17 @@ int main(int argc, char** argv)
             << "\n";
 
 
-        summary_file
-            << "covered_triangles,"
-            << coverage.covered_triangles
-            << "\n";
-
-
-        summary_file
-            << "total_triangles,"
-            << vectorOfTriangles.size()
-            << "\n";
-
-
-        summary_file
-            << "triangle_coverage_percent,"
-            << coverage.triangle_coverage_percent
-            << "\n";
-
-
-        summary_file
-            << "surface_coverage_percent,"
-            << coverage.area_coverage_percent
-            << "\n";
-
-
-        summary_file
-            << "covered_area_m2,"
-            << coverage.covered_area_m2
-            << "\n";
-
-
-        summary_file
-            << "total_area_m2,"
-            << coverage.total_area_m2
-            << "\n";
-
-
-        summary_file
-            << "average_stl_distance_mm,"
-            << coverage.average_nearest_distance_mm
-            << "\n";
-
-
-        summary_file
-            << "maximum_stl_distance_mm,"
-            << coverage.maximum_nearest_distance_mm
-            << "\n";
-
+        if(!raster)
+        {
+            summary_file << "covered_triangles," << coverage.covered_triangles << "\n"
+                         << "total_triangles," << vectorOfTriangles.size() << "\n"
+                         << "triangle_coverage_percent," << coverage.triangle_coverage_percent << "\n"
+                         << "surface_coverage_percent," << coverage.area_coverage_percent << "\n"
+                         << "covered_area_m2," << coverage.covered_area_m2 << "\n"
+                         << "total_area_m2," << coverage.total_area_m2 << "\n"
+                         << "average_stl_distance_mm," << coverage.average_nearest_distance_mm << "\n"
+                         << "maximum_stl_distance_mm," << coverage.maximum_nearest_distance_mm << "\n";
+        }
 
         summary_file.close();
     }
@@ -1538,87 +1454,22 @@ int main(int argc, char** argv)
     );
 
 
-    RCLCPP_INFO(
-        logger,
-        "Covered triangles: %zu / %zu",
-        coverage.covered_triangles,
-        vectorOfTriangles.size()
-    );
-
-
-    RCLCPP_INFO(
-        logger,
-        "Triangle coverage: %.2f %%",
-        coverage.triangle_coverage_percent
-    );
-
-
-    RCLCPP_INFO(
-        logger,
-        "Surface area coverage: %.2f %%",
-        coverage.area_coverage_percent
-    );
-
-
-    RCLCPP_INFO(
-        logger,
-        "Covered surface area: %.4f m^2 / %.4f m^2",
-        coverage.covered_area_m2,
-        coverage.total_area_m2
-    );
-
-
-    RCLCPP_INFO(
-        logger,
-        "Average TCP-to-STL distance: %.2f mm",
-        coverage.average_nearest_distance_mm
-    );
-
-
-    RCLCPP_INFO(
-        logger,
-        "Maximum TCP-to-STL distance: %.2f mm",
-        coverage.maximum_nearest_distance_mm
-    );
-
+    if(!raster)
+    {
+        RCLCPP_INFO(logger, "Covered triangles: %zu / %zu",
+                    coverage.covered_triangles, vectorOfTriangles.size());
+        RCLCPP_INFO(logger, "Triangle coverage: %.2f %%", coverage.triangle_coverage_percent);
+        RCLCPP_INFO(logger, "Surface area coverage: %.2f %%", coverage.area_coverage_percent);
+        RCLCPP_INFO(logger, "Covered surface area: %.4f m^2 / %.4f m^2",
+                    coverage.covered_area_m2, coverage.total_area_m2);
+        RCLCPP_INFO(logger, "Average TCP-to-STL distance: %.2f mm", coverage.average_nearest_distance_mm);
+        RCLCPP_INFO(logger, "Maximum TCP-to-STL distance: %.2f mm", coverage.maximum_nearest_distance_mm);
+    }
 
     // ============================================================
     // CLEAN SHUTDOWN
     // ============================================================
 
-    gripper_group_interface.reset();
-
-
-    spinner->cancel();
-
-
-    if(spinner_thread.joinable())
-    {
-        spinner_thread.join();
-    }
-
-
-    // Destroy ROS entities before rclcpp::shutdown().
-
-    tcp_marker_timer.reset();
-    marker_pub.reset();
-
-    tf_listener.reset();
-    tf_buffer.reset();
-
-
-    spinner->remove_node(node);
-
-    node.reset();
-
-    spinner.reset();
-
-
-    if(rclcpp::ok())
-    {
-        rclcpp::shutdown();
-    }
-
-
-    return 0;
+    shutdown();
+    return raster && !executionSuccessful ? 1 : 0;
 }

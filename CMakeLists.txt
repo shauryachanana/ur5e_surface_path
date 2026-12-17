@@ -10,6 +10,7 @@ find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
+find_package(moveit_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2 REQUIRED)
@@ -37,6 +38,7 @@ set(dependencies
   std_msgs
   trajectory_msgs
   moveit_ros_planning_interface
+  moveit_msgs
   geometric_shapes
   geometry_msgs
   tf2_geometry_msgs
@@ -76,11 +78,12 @@ install(PROGRAMS
   src/reconstruct_mesh.py
   DESTINATION lib/${PROJECT_NAME}
 )
-install(DIRECTORY meshes
-    DESTINATION share/${PROJECT_NAME}
+install(PROGRAMS src/show_tcp_trace.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME show_tcp_trace
 )
 
-install(DIRECTORY launch urdf config meshes worlds rviz
+install(DIRECTORY launch urdf meshes rviz
   DESTINATION share/${PROJECT_NAME}
 )
 

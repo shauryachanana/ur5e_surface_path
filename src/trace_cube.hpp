@@ -43,8 +43,17 @@
 // Shared by pathPlanning.cpp and rasterPlanning.cpp.
 constexpr double PEN_LENGTH = 0.05;
 
+inline const std::vector<double> SCAN_READY_JOINTS = {
+    -90.0 * M_PI / 180.0,
+    -110.0 * M_PI / 180.0,
+    -45.0 * M_PI / 180.0,
+    -110.0 * M_PI / 180.0,
+    -260.0 * M_PI / 180.0,
+    -180.0 * M_PI / 180.0
+};
+
 //pen tip height above the surface during a jump [m]
-constexpr double JUMP_LIFT = 0.05;
+constexpr double JUMP_LIFT = 0.01;
 
 extern std::ofstream visited;
 
@@ -215,12 +224,13 @@ std::vector<Waypoint> extractOrderedPath(std::stack<Waypoint> stackCopy);
 //fraction of the mesh's triangles that the planned path actually visits
 float computeCoveragePercent(const std::vector<Triangle> &plannedPathVec);
 //shows the coverage percentage and asks the operator to confirm (Y) or cancel (N)
-bool confirmPathExecution(float coveragePercent);
+bool confirmPathExecution(float coveragePercent, const char *coverageUnit = "surface triangles");
 //replays the already-planned, already-verified trajectories in order;
 //performs no planning/decision logic of its own
 //csvFilename: where the combined trajectory is dumped for offline replay
 bool executePlannedPath(const std::vector<Waypoint> &orderedWaypoints,
-                        const std::string &csvFilename = "final_trajectory.csv");
+                        const std::string &csvFilename = "final_trajectory.csv",
+                        bool waitForStart = false);
 
 void init();
 void goHome();

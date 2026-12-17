@@ -28,11 +28,12 @@
   <!-- create link fixed to the "world" -->
   <link name="world" />
 
+  <!-- Match the Gazebo floor, with 1 mm clearance at the fixed robot base. -->
   <link name="ground_plane">
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <box size="5 5 0"/>
+        <box size="5 5 0.018"/>
       </geometry>
       <material name="ground_white">
         <color rgba="1 1 1 0.5"/>
@@ -41,7 +42,7 @@
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <box size="5 5 0"/>
+        <box size="5 5 0.018"/>
       </geometry>
     </collision>
   </link>
@@ -70,11 +71,15 @@
   </xacro:ur_robot>
   <!-- at the bottom, after xacro:ur_robot -->
 
+    <xacro:property name="default_mesh" value="$(find ur5e_surface_path)/meshes/50cmCube.stl"/>
+    <xacro:property name="mesh_override" value="$(optenv UR5E_SURFACE_MESH)"/>
+    <xacro:property name="mesh_scale" value="$(optenv UR5E_SURFACE_MESH_SCALE 0.001)"/>
+    <xacro:property name="workpiece_mesh" value="${mesh_override or default_mesh}"/>
     <link name="cube">
     <visual>
       <geometry>
-        <mesh filename="file://$(find ur5e_surface_path)/meshes/50cmCube.stl"
-              scale="0.001 0.001 0.001"/>
+        <mesh filename="file://${workpiece_mesh}"
+              scale="${mesh_scale} ${mesh_scale} ${mesh_scale}"/>
       </geometry>
       <material name="red">
       <color rgba="1 0 0 1"/>
@@ -82,8 +87,8 @@
     </visual>
     <collision>
         <geometry>
-        <mesh filename="file://$(find ur5e_surface_path)/meshes/50cmCube.stl"
-              scale="0.001 0.001 0.001"/>
+        <mesh filename="file://${workpiece_mesh}"
+              scale="${mesh_scale} ${mesh_scale} ${mesh_scale}"/>
         </geometry>
     </collision>
     <inertial>
@@ -95,7 +100,7 @@
     <joint name="cube_joint" type="fixed">
     <parent link="world"/>
     <child link="cube"/>
-    <origin xyz="0.0 0.65 0.0" rpy="0 0 3.1415"/>
+    <origin xyz="$(optenv UR5E_SURFACE_XYZ 0 0.65 0)" rpy="$(optenv UR5E_SURFACE_RPY 0 0 3.141592653589793)"/>
     </joint>
 
   <gazebo reference="world">
